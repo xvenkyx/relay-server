@@ -125,7 +125,7 @@ function broadcastViewers(msg) {
 }
 
 function sendAdmin(msg) {
-  if (admin?.readyState === admin?.OPEN) admin.send(JSON.stringify(msg));
+  if (admin && admin.readyState === WebSocket.OPEN) admin.send(JSON.stringify(msg));
 }
 
 function broadcastAdminViewerCount() {
@@ -152,7 +152,7 @@ wss.on('connection', async (ws, req) => {
   // ── Publisher (Chrome extension) ───────────────────────────────────────────
   if (role === 'publisher') {
     if (secret !== RELAY_SECRET) { ws.close(4001, 'Unauthorized'); return; }
-    if (publisher?.readyState === publisher?.OPEN) publisher.close(4000, 'Replaced');
+    if (publisher && publisher.readyState === WebSocket.OPEN) publisher.close(4000, 'Replaced');
     publisher = ws;
     console.log('[relay] Publisher connected');
     ws.on('message', (raw) => {
@@ -232,7 +232,7 @@ wss.on('connection', async (ws, req) => {
   // ── Admin editor ────────────────────────────────────────────────────────────
   if (role === 'admin') {
     if (secret !== RELAY_SECRET) { ws.close(4001, 'Unauthorized'); return; }
-    if (admin?.readyState === admin?.OPEN) admin.close(4000, 'Replaced');
+    if (admin?.readyState === WebSocket.OPEN) admin.close(4000, 'Replaced');
     admin = ws;
     console.log('[relay] Admin connected');
     if (lastSnapshot) ws.send(JSON.stringify(lastSnapshot));
