@@ -73,7 +73,7 @@ function openDeepgramSocket(streamLabel, onCaption) {
     // No encoding param — Deepgram auto-detects webm/opus container from MediaRecorder
     punctuate: 'true',
     interim_results: 'true',
-    utterance_end_ms: '1000',
+    utterance_end_ms: '2000',
     vad_events: 'true',
   });
 
