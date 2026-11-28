@@ -1,0 +1,6 @@
+{
+  "PORT": 3001,
+  "RELAY_SECRET": "your_relay_secret_here",
+  "VALIDATE_URL": "https://ln9uzv43q5.execute-api.us-east-1.amazonaws.com/prod/validate",
+  "DEEPGRAM_API_KEY": "your_deepgram_api_key_here"
+}

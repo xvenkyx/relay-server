@@ -2,11 +2,25 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
-const { WebSocketServer } = require('ws');
+const { WebSocketServer, WebSocket } = require('ws');
 
-const PORT = process.env.PORT || 3001;
-const RELAY_SECRET = process.env.RELAY_SECRET || 'changeme';
-const VALIDATE_URL = process.env.VALIDATE_URL || 'https://ln9uzv43q5.execute-api.us-east-1.amazonaws.com/prod/validate';
+// Load config from server-config.json next to server.js
+// Falls back to defaults if file is missing
+function loadConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, 'server-config.json'), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+const cfg = loadConfig();
+
+const PORT          = cfg.PORT          || 3001;
+const RELAY_SECRET  = cfg.RELAY_SECRET  || 'changeme';
+const VALIDATE_URL  = cfg.VALIDATE_URL  || 'https://ln9uzv43q5.execute-api.us-east-1.amazonaws.com/prod/validate';
+const DEEPGRAM_KEY  = cfg.DEEPGRAM_API_KEY || '';
+
+// ── HTTP server ───────────────────────────────────────────────────────────────
 
 const server = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
@@ -17,152 +31,224 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(data);
     });
-  } else if (url === '/admin') {
-    const file = path.join(__dirname, 'admin.html');
-    fs.readFile(file, (err, data) => {
-      if (err) { res.writeHead(404); res.end('Not found'); return; }
-      res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(data);
-    });
   } else {
-    res.writeHead(404);
-    res.end();
+    res.writeHead(404); res.end();
   }
 });
 
-// ── License validation against Lambda ────────────────────────
+// ── License validation (on connect only) ──────────────────────────────────────
 
 function validateCode(code) {
   return new Promise((resolve) => {
     const body = JSON.stringify({ code });
     const urlObj = new URL(VALIDATE_URL);
     const options = {
-      hostname: urlObj.hostname,
-      path: urlObj.pathname,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body),
-      },
+      hostname: urlObj.hostname, path: urlObj.pathname, method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
     };
     const req = https.request(options, (res) => {
       let raw = '';
-      res.on('data', (c) => (raw += c));
-      res.on('end', () => {
-        resolve(res.statusCode === 200);
-      });
+      res.on('data', c => (raw += c));
+      res.on('end', () => resolve(res.statusCode === 200));
     });
-    req.on('error', () => resolve(true)); // network blip — keep viewer connected
-    req.write(body);
-    req.end();
+    req.on('error', () => resolve(true));
+    req.write(body); req.end();
   });
 }
 
+// ── Deepgram streaming ────────────────────────────────────────────────────────
+// Opens one Deepgram WebSocket per audio stream.
+// streamLabel: 'mic' | 'system'
+// onCaption: ({ source, text, isFinal }) => void
+
+function openDeepgramSocket(streamLabel, onCaption) {
+  if (!DEEPGRAM_KEY) {
+    console.warn('[deepgram] No API key set — captions disabled');
+    return null;
+  }
+
+  const params = new URLSearchParams({
+    model: 'nova-3',
+    language: 'en',
+    encoding: 'opus',          // webm/opus from MediaRecorder
+    sample_rate: '48000',      // MediaRecorder default
+    channels: '1',
+    punctuate: 'true',
+    interim_results: 'true',
+    utterance_end_ms: '1000',
+    vad_events: 'true',
+  });
+
+  const dgUrl = `wss://api.deepgram.com/v1/listen?${params}`;
+  const dg = new WebSocket(dgUrl, { headers: { Authorization: `Token ${DEEPGRAM_KEY}` } });
+
+  dg.on('open', () => console.log(`[deepgram:${streamLabel}] connected`));
+
+  dg.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+
+    // Deepgram transcript event
+    if (msg.type === 'Results') {
+      const alt = msg?.channel?.alternatives?.[0];
+      if (!alt || !alt.transcript) return;
+      const source = streamLabel === 'mic' ? 'client' : 'meeting';
+      onCaption({ source, text: alt.transcript, isFinal: msg.is_final });
+    }
+  });
+
+  dg.on('error', e => console.error(`[deepgram:${streamLabel}] error:`, e.message));
+  dg.on('close', (code, reason) => console.log(`[deepgram:${streamLabel}] closed ${code} ${reason}`));
+
+  return dg;
+}
+
+// ── State ─────────────────────────────────────────────────────────────────────
+
 const wss = new WebSocketServer({ server });
 
-const viewers = new Set();       // Set of { ws, code, heartbeatTimer }
+const viewers = new Set();
 let publisher = null;
 let admin = null;
 
-// Last known admin-edited snapshot — new viewers get it immediately
+// Audio publisher state — one per session, two streams each
+// sessions: Map<sessionId, { mic: ws|null, system: ws|null, dgMic: ws|null, dgSystem: ws|null }>
+const audioSessions = new Map();
+
 let lastSnapshot = null;
 
-function broadcast(msg) {
+function broadcastViewers(msg) {
   const raw = JSON.stringify(msg);
-  for (const viewer of viewers) {
-    if (viewer.ws.readyState === viewer.ws.OPEN) viewer.ws.send(raw);
+  for (const ws of viewers) {
+    if (ws.readyState === ws.OPEN) ws.send(raw);
   }
 }
 
-function removeViewer(viewer) {
-  clearInterval(viewer.heartbeatTimer);
-  viewers.delete(viewer);
-  console.log(`[relay] Viewer disconnected (${viewers.size} remaining)`);
+function sendAdmin(msg) {
+  if (admin?.readyState === admin?.OPEN) admin.send(JSON.stringify(msg));
 }
 
+function broadcastAdminViewerCount() {
+  sendAdmin({ type: 'viewer-count', count: viewers.size });
+}
+
+// ── WebSocket handler ─────────────────────────────────────────────────────────
+
 wss.on('connection', async (ws, req) => {
-  const url = new URL(req.url, `http://localhost`);
-  const role = url.searchParams.get('role');
+  const url    = new URL(req.url, 'http://localhost');
+  const role   = url.searchParams.get('role');
   const secret = url.searchParams.get('secret');
   const rawToken = (url.searchParams.get('token') || '').trim();
-  // If the token is a JWT (three base64 segments), extract the `code` field from its payload
+
+  // Extract license code from plain token or JWT payload
   let code = rawToken.toUpperCase();
   if (rawToken.split('.').length === 3) {
     try {
       const payload = JSON.parse(Buffer.from(rawToken.split('.')[1], 'base64').toString('utf8'));
       if (payload.code) code = payload.code.trim().toUpperCase();
-    } catch { /* malformed JWT — fall through with raw value */ }
+    } catch { /* malformed JWT */ }
   }
 
-  // ── Publisher (Chrome extension) ──────────────────────────────
+  // ── Publisher (Chrome extension) ───────────────────────────────────────────
   if (role === 'publisher') {
     if (secret !== RELAY_SECRET) { ws.close(4001, 'Unauthorized'); return; }
-    if (publisher && publisher.readyState === publisher.OPEN) {
-      publisher.close(4000, 'Replaced');
-    }
+    if (publisher?.readyState === publisher?.OPEN) publisher.close(4000, 'Replaced');
     publisher = ws;
     console.log('[relay] Publisher connected');
-
     ws.on('message', (raw) => {
-      let msg;
-      try { msg = JSON.parse(raw); } catch { return; }
+      let msg; try { msg = JSON.parse(raw); } catch { return; }
+      sendAdmin(msg);
+      if (msg.type === 'stream-start' || msg.type === 'stream-end') broadcastViewers(msg);
+    });
+    ws.on('close', () => { if (publisher === ws) publisher = null; console.log('[relay] Publisher disconnected'); });
+    return;
+  }
 
-      // Forward stream events to admin editor (not directly to viewers)
-      if (admin && admin.readyState === admin.OPEN) {
-        admin.send(JSON.stringify(msg));
-      }
+  // ── Audio publisher (Tauri viewer-app, two streams) ────────────────────────
+  if (role === 'audio-publisher') {
+    if (secret !== RELAY_SECRET && code.length < 4) {
+      // Allow by token (viewer token from Tauri app) OR relay secret
+      const valid = await validateCode(code);
+      if (!valid && secret !== RELAY_SECRET) { ws.close(4001, 'Unauthorized'); return; }
+    }
 
-      // Also broadcast stream-start/end so viewer knows state
-      if (msg.type === 'stream-start' || msg.type === 'stream-end') {
-        broadcast(msg);
-      }
+    const sessionId  = url.searchParams.get('session') || rawToken.slice(0, 12) || 'default';
+    const streamLabel = url.searchParams.get('stream') || 'mic'; // 'mic' or 'system'
+
+    // Get or create session
+    if (!audioSessions.has(sessionId)) {
+      audioSessions.set(sessionId, { mic: null, system: null, dgMic: null, dgSystem: null });
+    }
+    const session = audioSessions.get(sessionId);
+
+    // Open Deepgram connection for this stream
+    const dgConn = openDeepgramSocket(streamLabel, ({ source, text, isFinal }) => {
+      const captionMsg = { type: 'audio-transcript', source, text, isFinal, ts: Date.now() };
+      sendAdmin(captionMsg);
+    });
+
+    // Store ws and dg connection in session
+    if (streamLabel === 'mic') {
+      if (session.mic?.readyState === WebSocket.OPEN) session.mic.close(4000, 'Replaced');
+      session.mic = ws;
+      if (session.dgMic?.readyState === WebSocket.OPEN) session.dgMic.close();
+      session.dgMic = dgConn;
+    } else {
+      if (session.system?.readyState === WebSocket.OPEN) session.system.close(4000, 'Replaced');
+      session.system = ws;
+      if (session.dgSystem?.readyState === WebSocket.OPEN) session.dgSystem.close();
+      session.dgSystem = dgConn;
+    }
+
+    console.log(`[relay] Audio publisher connected session=${sessionId} stream=${streamLabel}`);
+    sendAdmin({ type: 'audio-status', status: 'connected', session: sessionId, stream: streamLabel });
+
+    // Forward binary audio to Deepgram
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) return;
+      const dg = streamLabel === 'mic' ? session.dgMic : session.dgSystem;
+      if (dg?.readyState === WebSocket.OPEN) dg.send(data);
     });
 
     ws.on('close', () => {
-      if (publisher === ws) publisher = null;
-      console.log('[relay] Publisher disconnected');
+      console.log(`[relay] Audio publisher disconnected session=${sessionId} stream=${streamLabel}`);
+      const dg = streamLabel === 'mic' ? session.dgMic : session.dgSystem;
+      if (dg?.readyState === WebSocket.OPEN) {
+        // Send KeepAlive close to Deepgram
+        try { dg.send(JSON.stringify({ type: 'CloseStream' })); } catch {}
+        setTimeout(() => { try { dg.close(); } catch {} }, 500);
+      }
+      if (streamLabel === 'mic') { session.mic = null; session.dgMic = null; }
+      else { session.system = null; session.dgSystem = null; }
+      // Clean up session if both streams gone
+      if (!session.mic && !session.system) {
+        audioSessions.delete(sessionId);
+        sendAdmin({ type: 'audio-status', status: 'disconnected', session: sessionId });
+      }
     });
     return;
   }
 
-  // ── Admin editor ──────────────────────────────────────────────
+  // ── Admin editor ────────────────────────────────────────────────────────────
   if (role === 'admin') {
     if (secret !== RELAY_SECRET) { ws.close(4001, 'Unauthorized'); return; }
-    if (admin && admin.readyState === admin.OPEN) {
-      admin.close(4000, 'Replaced');
-    }
+    if (admin?.readyState === admin?.OPEN) admin.close(4000, 'Replaced');
     admin = ws;
     console.log('[relay] Admin connected');
-
-    if (lastSnapshot) {
-      ws.send(JSON.stringify(lastSnapshot));
-    }
-
+    if (lastSnapshot) ws.send(JSON.stringify(lastSnapshot));
+    ws.send(JSON.stringify({ type: 'viewer-count', count: viewers.size }));
     ws.on('message', (raw) => {
-      let msg;
-      try { msg = JSON.parse(raw); } catch { return; }
-
-      if (msg.type === 'admin-edit') {
-        lastSnapshot = msg;
-        broadcast(msg);
-      }
-
-      if (msg.type === 'popup') {
-        broadcast(msg);
-      }
+      let msg; try { msg = JSON.parse(raw); } catch { return; }
+      if (msg.type === 'admin-edit') { lastSnapshot = msg; broadcastViewers(msg); }
+      if (msg.type === 'popup')      { broadcastViewers(msg); }
     });
-
-    ws.on('close', () => {
-      if (admin === ws) admin = null;
-      console.log('[relay] Admin disconnected');
-    });
+    ws.on('close', () => { if (admin === ws) admin = null; console.log('[relay] Admin disconnected'); });
     return;
   }
 
-  // ── Viewer ────────────────────────────────────────────────────
+  // ── Viewer ──────────────────────────────────────────────────────────────────
   if (!code || code.length < 4) { ws.close(4001, 'No license code'); return; }
 
-  // Validate on connect
   const valid = await validateCode(code);
   if (!valid) {
     ws.close(4003, 'Invalid or revoked license');
@@ -170,40 +256,27 @@ wss.on('connection', async (ws, req) => {
     return;
   }
 
-  const viewer = { ws, code, heartbeatTimer: null };
-  viewers.add(viewer);
+  viewers.add(ws);
   console.log(`[relay] Viewer connected code=${code} (${viewers.size} total)`);
-
-  // Send current content immediately
-  if (lastSnapshot) {
-    ws.send(JSON.stringify(lastSnapshot));
-  }
-
-  // 30s heartbeat — kick viewer if license is revoked
-  viewer.heartbeatTimer = setInterval(async () => {
-    const still = await validateCode(viewer.code);
-    if (!still) {
-      console.log(`[relay] Revoking viewer code=${viewer.code}`);
-      viewer.ws.close(4003, 'License revoked');
-      removeViewer(viewer);
-    }
-  }, 30000);
+  broadcastAdminViewerCount();
+  if (lastSnapshot) ws.send(JSON.stringify(lastSnapshot));
 
   ws.on('message', (raw) => {
-    let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
+    let msg; try { msg = JSON.parse(raw); } catch { return; }
     if (msg.type === 'user-note') {
-      broadcast(msg);
-      if (admin && admin.readyState === admin.OPEN) admin.send(JSON.stringify(msg));
-      if (publisher && publisher.readyState === publisher.OPEN) publisher.send(JSON.stringify(msg));
+      broadcastViewers(msg); sendAdmin(msg);
+      if (publisher?.readyState === publisher?.OPEN) publisher.send(JSON.stringify(msg));
     }
   });
 
   ws.on('close', () => {
-    removeViewer(viewer);
+    viewers.delete(ws);
+    console.log(`[relay] Viewer disconnected (${viewers.size} remaining)`);
+    broadcastAdminViewerCount();
   });
 });
 
 server.listen(PORT, () => {
   console.log(`[relay] Server running on port ${PORT}`);
+  if (!DEEPGRAM_KEY) console.warn('[relay] WARNING: DEEPGRAM_API_KEY not set — audio captions disabled');
 });
