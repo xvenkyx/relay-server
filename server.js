@@ -70,9 +70,7 @@ function openDeepgramSocket(streamLabel, onCaption) {
   const params = new URLSearchParams({
     model: 'nova-3',
     language: 'en',
-    encoding: 'opus',          // webm/opus from MediaRecorder
-    sample_rate: '48000',      // MediaRecorder default
-    channels: '1',
+    // No encoding param — Deepgram auto-detects webm/opus container from MediaRecorder
     punctuate: 'true',
     interim_results: 'true',
     utterance_end_ms: '1000',
@@ -116,6 +114,7 @@ let admin = null;
 const audioSessions = new Map();
 
 let lastSnapshot = null;
+let lastAudioStatus = null;
 
 function broadcastViewers(msg) {
   const raw = JSON.stringify(msg);
@@ -201,7 +200,8 @@ wss.on('connection', async (ws, req) => {
     }
 
     console.log(`[relay] Audio publisher connected session=${sessionId} stream=${streamLabel}`);
-    sendAdmin({ type: 'audio-status', status: 'connected', session: sessionId, stream: streamLabel });
+    lastAudioStatus = { type: 'audio-status', status: 'connected', session: sessionId };
+    sendAdmin(lastAudioStatus);
 
     // Forward binary audio to Deepgram
     ws.on('message', (data, isBinary) => {
@@ -223,7 +223,8 @@ wss.on('connection', async (ws, req) => {
       // Clean up session if both streams gone
       if (!session.mic && !session.system) {
         audioSessions.delete(sessionId);
-        sendAdmin({ type: 'audio-status', status: 'disconnected', session: sessionId });
+        lastAudioStatus = { type: 'audio-status', status: 'disconnected', session: sessionId };
+        sendAdmin(lastAudioStatus);
       }
     });
     return;
@@ -237,6 +238,7 @@ wss.on('connection', async (ws, req) => {
     console.log('[relay] Admin connected');
     if (lastSnapshot) ws.send(JSON.stringify(lastSnapshot));
     ws.send(JSON.stringify({ type: 'viewer-count', count: viewers.size }));
+    if (lastAudioStatus) ws.send(JSON.stringify(lastAudioStatus));
     ws.on('message', (raw) => {
       let msg; try { msg = JSON.parse(raw); } catch { return; }
       if (msg.type === 'admin-edit') { lastSnapshot = msg; broadcastViewers(msg); }
