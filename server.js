@@ -61,21 +61,30 @@ function validateCode(code) {
 // streamLabel: 'mic' | 'system'
 // onCaption: ({ source, text, isFinal }) => void
 
-function openDeepgramSocket(streamLabel, onCaption) {
+function openDeepgramSocket(streamLabel, onCaption, opts = {}) {
   if (!DEEPGRAM_KEY) {
     console.warn('[deepgram] No API key set — captions disabled');
     return null;
   }
 
-  const params = new URLSearchParams({
+  const base = {
     model: 'nova-3',
     language: 'en',
-    // No encoding param — Deepgram auto-detects webm/opus container from MediaRecorder
     punctuate: 'true',
     interim_results: 'true',
     utterance_end_ms: '2000',
     vad_events: 'true',
-  });
+  };
+
+  // Raw linear16 from Rust WASAPI loopback needs explicit encoding + sample_rate
+  // webm/opus from MediaRecorder is auto-detected (no encoding param)
+  if (opts.encoding) {
+    base.encoding = opts.encoding;
+    base.sample_rate = String(opts.sample_rate || 44100);
+    base.channels = '1';
+  }
+
+  const params = new URLSearchParams(base);
 
   const dgUrl = `wss://api.deepgram.com/v1/listen?${params}`;
   const dg = new WebSocket(dgUrl, { headers: { Authorization: `Token ${DEEPGRAM_KEY}` } });
@@ -171,8 +180,10 @@ wss.on('connection', async (ws, req) => {
       if (!valid && secret !== RELAY_SECRET) { ws.close(4001, 'Unauthorized'); return; }
     }
 
-    const sessionId  = url.searchParams.get('session') || rawToken.slice(0, 12) || 'default';
+    const sessionId   = url.searchParams.get('session') || rawToken.slice(0, 12) || 'default';
     const streamLabel = url.searchParams.get('stream') || 'mic'; // 'mic' or 'system'
+    const encoding    = url.searchParams.get('encoding') || null;  // 'linear16' for Rust stream
+    const sampleRate  = parseInt(url.searchParams.get('sample_rate') || '0', 10) || null;
 
     // Get or create session
     if (!audioSessions.has(sessionId)) {
@@ -181,10 +192,11 @@ wss.on('connection', async (ws, req) => {
     const session = audioSessions.get(sessionId);
 
     // Open Deepgram connection for this stream
+    const dgOpts = encoding ? { encoding, sample_rate: sampleRate } : {};
     const dgConn = openDeepgramSocket(streamLabel, ({ source, text, isFinal }) => {
       const captionMsg = { type: 'audio-transcript', source, text, isFinal, ts: Date.now() };
       sendAdmin(captionMsg);
-    });
+    }, dgOpts);
 
     // Store ws and dg connection in session
     if (streamLabel === 'mic') {
